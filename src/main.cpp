@@ -108,6 +108,7 @@ static void print_help(const char* prog) {
     printf("  -n INT   Number of nodes to generate (default: 10)\n");
     printf("  -s FLOAT Sigma for Gaussian weighting (default: 2.0)\n");
     printf("  -t FLOAT Adjacency threshold (default: 0.01)\n");
+    printf("  --ocean  Gerstner barrel wave on an NX x NZ node grid (-x NX, -z NZ, --time T)\n");
     printf("  -h       Show this help\n");
 }
 
@@ -115,6 +116,8 @@ int main(int argc, char* argv[]) {
     int node_count = 10;
     double sigma = 2.0;
     double threshold = 0.01;
+    int ocean = 0, nx = 97, nz = 49;
+    double t_ocean = 0.0;
     
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
@@ -123,6 +126,14 @@ int main(int argc, char* argv[]) {
             sigma = atof(argv[++i]);
         } else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
             threshold = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--ocean") == 0) {
+            ocean = 1;
+        } else if (strcmp(argv[i], "-x") == 0 && i + 1 < argc) {
+            nx = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
+            nz = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--time") == 0 && i + 1 < argc) {
+            t_ocean = atof(argv[++i]);
         } else if (strcmp(argv[i], "-h") == 0) {
             print_help(argv[0]);
             return 0;
@@ -133,6 +144,25 @@ int main(int argc, char* argv[]) {
         }
     }
     
+    if (ocean) {
+        if (nx < 2 || nz < 2 || (long)nx * nz > 1000000) { fprintf(stderr, "Grid must be 2..1e6 nodes\n"); return 1; }
+        if (!dir_exists("output")) mkdir("output", 0755);
+        auto t0 = std::chrono::high_resolution_clock::now();
+        OceanParams p = ocean_default_params();
+        p.sigma_z = p.L * 0.6;
+        Graph3D* g = graph3d_create();
+        double* vel = (double*)malloc((size_t)nx * nz * 3 * sizeof(double));
+        if (!g || !vel || !graph3d_make_grid(g, nx, nz, p.L * 2.4, p.L * 2.0)) { fprintf(stderr, "FATAL: ocean grid\n"); return 1; }
+        graph3d_gerstner(g, &p, t_ocean, vel);
+        graph3d_export_ocean_obj(g, vel, nx, nz, 0.12, p.vmax, "output/ocean_scene.obj");
+        graph3d_export_ocean_csv(g, vel, "output/ocean_velocity.csv");
+        printf("[PERF] %d nodes in %.4f seconds\n", g->node_count,
+               std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count());
+        free(vel);
+        graph3d_destroy(g);
+        return 0;
+    }
+
     printf("\n========================================\n");
     printf("        3DAI ENGINE - TERMINAL SIM      \n");
     printf("========================================\n");

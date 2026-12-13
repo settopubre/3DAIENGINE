@@ -360,3 +360,132 @@ void graph3d_print_summary(const Graph3D* graph) {
     }
     printf("======================\n\n");
 }
+
+/* ---------------- Barreling wave on the graph nodes ---------------- */
+
+OceanParams ocean_default_params(void) {
+    OceanParams p = {10.0, 1.05, 3.6, 0.6, 2.4, 0.7, 0.5, 0.0, 10.0};  /* 2.1 m wave, 0..10 m/s */
+    return p;
+}
+
+/* nx*nz nodes on a regular grid in x,z (y = 0), stored in the graph's own Vec3 array. */
+int graph3d_make_grid(Graph3D* graph, int nx, int nz, double size_x, double size_z) {
+    if (!graph || nx < 2 || nz < 2) return 0;
+    free(graph->nodes);
+    graph->node_count = nx * nz;
+    graph->nodes = (Vec3*)malloc((size_t)graph->node_count * sizeof(Vec3));
+    if (!graph->nodes) { graph->node_count = 0; return 0; }
+    for (int j = 0; j < nz; j++)
+        for (int i = 0; i < nx; i++) {
+            Vec3 v = vec3_create((double)i / (nx - 1) * size_x - size_x * 0.5, 0.0,
+                                 (double)j / (nz - 1) * size_z - size_z * 0.5);
+            v.id = j * nx + i;
+            graph->nodes[v.id] = v;
+        }
+    return 1;
+}
+
+/* Node x,z are the rest position; vel[3*i..] gets the exact time derivative of the motion.
+ * Barrel wave (travels +x): th = k x0 - w t, w = c k, ph = th + skew sin(th), g = 1 + skew cos(th)
+ *   X = -Q A sin(ph), Y = A cos(ph), x = x0 + X + lean (Y + A), y = Y
+ *   vy = A w g sin(ph), vx = Q A w g cos(ph) + lean vy
+ * skew > 0 speeds the crest up and slows the trough; Q > 1/(kA) rolls the crest into a loop (the barrel);
+ * lean tilts that loop forward so the lip is thrown over the face. Q and lean follow a Gaussian along z.
+ * Two small chop waves (deep-water speed) are added on top. */
+void graph3d_gerstner(Graph3D* graph, const OceanParams* p, double t, double* vel) {
+    if (!graph || !graph->nodes || !p || !vel) return;
+    const double PI = 3.14159265358979323846;
+    const double ang[2] = {0.45, -0.60}, wl[2] = {0.45, 0.30}, am[2] = {0.05, 0.03};
+    double k0 = 2.0 * PI / p->L, w0 = p->c * k0;
+    #pragma omp parallel for
+    for (int n = 0; n < graph->node_count; n++) {
+        double x0 = graph->nodes[n].x, z0 = graph->nodes[n].z;
+        double s = p->sigma_z > 0.0 ? exp(-z0 * z0 / (2.0 * p->sigma_z * p->sigma_z)) : 1.0;
+        double Q = p->q_flat + (p->q_barrel - p->q_flat) * s, lean = p->lean * s;
+        double th = k0 * x0 - w0 * t, ph = th + p->skew * sin(th), g = 1.0 + p->skew * cos(th);
+        double Y = p->A * cos(ph);
+        double x = x0 - Q * p->A * sin(ph) + lean * (Y + p->A), y = Y, z = z0;
+        double vy = p->A * w0 * g * sin(ph);
+        double vx = Q * p->A * w0 * g * cos(ph) + lean * vy, vz = 0.0;
+        for (int m = 0; m < 2; m++) {  /* chop */
+            double k = 2.0 * PI / (p->L * wl[m]), A = p->A * am[m], w = sqrt(9.81 * k), q = 0.5;
+            double dx = cos(ang[m]), dz = sin(ang[m]);
+            double a = k * (dx * x0 + dz * z0) - w * t, c = cos(a), sn = sin(a);
+            x -= q * A * dx * sn;  z -= q * A * dz * sn;  y += A * c;
+            vx += q * A * w * dx * c;  vz += q * A * w * dz * c;  vy += A * w * sn;
+        }
+        graph->nodes[n].x = x; graph->nodes[n].y = y; graph->nodes[n].z = z;
+        vel[3 * n] = vx; vel[3 * n + 1] = vy; vel[3 * n + 2] = vz;
+    }
+}
+
+/* blue (0) -> cyan -> green -> yellow -> red (1) */
+static void speed_color(double t, double* r, double* g, double* b) {
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    if (t < 0.25)      { *r = 0; *g = 4 * t; *b = 1; }
+    else if (t < 0.5)  { *r = 0; *g = 1; *b = 1 - 4 * (t - 0.25); }
+    else if (t < 0.75) { *r = 4 * (t - 0.5); *g = 1; *b = 0; }
+    else               { *r = 1; *g = 1 - 4 * (t - 0.75); *b = 0; }
+}
+
+/* OBJ: surface triangles plus one arrow per node (shaft + two barbs) pointing along the velocity, length =
+ * speed * vscale, coloured on the fixed 0..vmax scale. Vertices use "v x y z r g b" (Blender reads these). */
+int graph3d_export_ocean_obj(const Graph3D* graph, const double* vel, int nx, int nz, double vscale, double vmax, const char* filename) {
+    if (!graph || !graph->nodes || !vel || !filename || graph->node_count != nx * nz || vmax <= 0.0) return 0;
+    DEFER_FILE(fp) = fopen(filename, "w");
+    if (!fp) { fprintf(stderr, "ERROR: Cannot create %s\n", filename); return 0; }
+    int N = graph->node_count;
+    double lo = 1e300, hi = 0.0;
+    for (int n = 0; n < N; n++) {
+        double s = sqrt(vel[3*n]*vel[3*n] + vel[3*n+1]*vel[3*n+1] + vel[3*n+2]*vel[3*n+2]);
+        if (s < lo) lo = s;
+        if (s > hi) hi = s;
+    }
+    fprintf(fp, "# 3DAI Engine - barreling wave | nodes %d | speed %.3f..%.3f m/s | colour 0..%.1f\n", N, lo, hi, vmax);
+    for (int n = 0; n < N; n++)
+        fprintf(fp, "v %.5f %.5f %.5f 0.05 0.12 0.25\n", graph->nodes[n].x, graph->nodes[n].y, graph->nodes[n].z);
+    for (int n = 0; n < N; n++) {
+        double px = graph->nodes[n].x, py = graph->nodes[n].y, pz = graph->nodes[n].z;
+        double vx = vel[3*n], vy = vel[3*n+1], vz = vel[3*n+2], sp = sqrt(vx*vx + vy*vy + vz*vz), r, g, b;
+        speed_color(sp / vmax, &r, &g, &b);
+        double ux = sp > 1e-9 ? vx / sp : 1, uy = sp > 1e-9 ? vy / sp : 0, uz = sp > 1e-9 ? vz / sp : 0;
+        double len = sp * vscale;
+        double tx = px + ux * len, ty = py + uy * len, tz = pz + uz * len;
+        /* barb side axis: u x up (or u x x when u is vertical) */
+        double sx = -uz, sy = 0.0, sz = ux;
+        double sl = sqrt(sx*sx + sy*sy + sz*sz);
+        if (sl < 1e-6) { sx = 0; sy = -uz; sz = uy; sl = sqrt(sy*sy + sz*sz); if (sl < 1e-6) { sx = 0; sy = 1; sz = 0; sl = 1; } }
+        sx /= sl; sy /= sl; sz /= sl;
+        double back = 0.25 * len, side = 0.12 * len;
+        const char* fmt = "v %.5f %.5f %.5f %.3f %.3f %.3f\n";
+        fprintf(fp, fmt, px, py, pz, r, g, b);
+        fprintf(fp, fmt, tx, ty, tz, r, g, b);
+        fprintf(fp, fmt, tx - ux * back + sx * side, ty - uy * back + sy * side, tz - uz * back + sz * side, r, g, b);
+        fprintf(fp, fmt, tx - ux * back - sx * side, ty - uy * back - sy * side, tz - uz * back - sz * side, r, g, b);
+    }
+    for (int j = 0; j + 1 < nz; j++)
+        for (int i = 0; i + 1 < nx; i++) {
+            int a = j * nx + i + 1, b = j * nx + i + 2, c = (j + 1) * nx + i + 2, d = (j + 1) * nx + i + 1;
+            fprintf(fp, "f %d %d %d\nf %d %d %d\n", a, d, c, a, c, b);
+        }
+    for (int n = 0; n < N; n++) {
+        int v = N + 4 * n + 1;
+        fprintf(fp, "l %d %d\nl %d %d\nl %d %d\n", v, v + 1, v + 1, v + 2, v + 1, v + 3);
+    }
+    printf("  Exported: %s\n", filename);
+    return 1;
+}
+
+int graph3d_export_ocean_csv(const Graph3D* graph, const double* vel, const char* filename) {
+    if (!graph || !graph->nodes || !vel || !filename) return 0;
+    DEFER_FILE(fp) = fopen(filename, "w");
+    if (!fp) { fprintf(stderr, "ERROR: Cannot create %s\n", filename); return 0; }
+    fprintf(fp, "id,x,y,z,vx,vy,vz,speed\n");
+    for (int n = 0; n < graph->node_count; n++) {
+        const double* v = vel + 3 * n;
+        fprintf(fp, "%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n", n, graph->nodes[n].x, graph->nodes[n].y, graph->nodes[n].z,
+                v[0], v[1], v[2], sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]));
+    }
+    printf("  Exported: %s\n", filename);
+    return 1;
+}
